@@ -59,7 +59,7 @@ try:
 except ImportError:          # the tests run on Windows
     pwd = None
 
-VERSION = "2.5.1"
+VERSION = "2.12.0"
 PROTOCOL = 2
 DEFAULT_PORT = 7820
 DEFAULT_MS, MIN_MS, MAX_MS = 1000, 10, 10000
@@ -408,6 +408,8 @@ def gather(spec):
     nv = spec.get("nvidia")
     if isinstance(nv, dict):
         out["nvidia"] = {"gpu": nvidia_rows("gpu", nv.get("gpu") or []), "apps": nvidia_rows("compute-apps", nv.get("apps") or [])}
+    if MAC and "macgpu" in spec:
+        out["mac"] = mac_gpu_readings()                # this Mac's GPU: IOReport and the IOGPU driver
     if denied:
         out["denied"] = denied[:16]
     return out
@@ -1993,7 +1995,8 @@ class Programs(object):
 
 
 class Gpu(object):
-    """A graphics card with its own memory: NVIDIA's from nvidia-smi, AMD's from /sys."""
+    """A graphics card with its own memory: NVIDIA's from nvidia-smi, AMD's from /sys,
+    a Mac's from IOReport and the IOGPU driver."""
 
     MIN = 512 << 20
     EVERY = 2.0
@@ -2045,7 +2048,10 @@ class Gpu(object):
         return best
 
     def _refresh(self):
-        self.value = self._nvidia() if self.smi else self._amd()
+        if MAC:                                        # IOReport's readings, defined in the Mac section below
+            self.value = mac_gpu_overview()
+        else:
+            self.value = self._nvidia() if self.smi else self._amd()
         self.busy = False
 
     def sample(self):
@@ -2115,7 +2121,7 @@ class Memory(object):
         return {"ram": {"installed": r["installed"], "total": r["total"], "avail": r["avail"], "err": None, "countersErr": None,
                         "lists": r["lists"], "uses": [list(p) for p in r["uses"]], "kernel": [], "pagedAll": 0,
                         "progs": self.programs.sample()},
-                "commit": None, "swap": r["swap"], "cpu": round(cpu[0], 1) if cpu else None, "gpu": None, "gpuErr": None}
+                "commit": None, "swap": r["swap"], "cpu": round(cpu[0], 1) if cpu else None, "gpu": self.gpu.sample(), "gpuErr": None}
 
 
 # ---------------------------------------------------------------------------
@@ -3444,6 +3450,270 @@ if MAC:
         """The "iokit" feed: every disk's running totals, as mac_disks has them."""
         return dict((n, list(d["stats"])) for n, d in mac_disks().items())
 
+    # The GPU, for the gpu feed's "mac" readings and the Overview's row: IOReport's
+    # GPU Stats group (the share of each interval the GPU spent busy, under "3D"),
+    # the Energy Model's GPU energy (power in watts), and the IOGPU driver's own
+    # statistics — the two real engines, tiler (geometry) and renderer
+    # (fragments/compute), which IOReport doesn't resolve, and the memory wired
+    # for the GPU and the pool it was carved from. The readings are what the
+    # app's own Mac reader (gpumon.MacGpus) produces, so the GPU page shows a
+    # remote Mac the way it shows this one.
+
+    def _gpu_chip_name():
+        return printable(mac_sysctl_raw("machdep.cpu.brand_string").decode("utf-8", "replace").strip("\0 ")) or "GPU"
+
+    def _gpu_dbl(d, key):
+        """A PerformanceStatistics value: a double, where the agent's other CF reads are whole numbers."""
+        k = _cfstr(key)
+        try:
+            v = _cf.CFDictionaryGetValue(d, k) if d else None
+            x = ctypes.c_double()
+            return x.value if (v and _cf.CFNumberGetValue(v, 6, ctypes.byref(x))) else None
+        finally:
+            _cf.CFRelease(k)
+
+    _cf.CFDictionaryGetCount.argtypes = [c_void_p]
+    _cf.CFDictionaryGetCount.restype = ctypes.c_long
+    _cf.CFDictionaryCreateMutableCopy.argtypes = [c_void_p, ctypes.c_long, c_void_p]
+    _cf.CFDictionaryCreateMutableCopy.restype = c_void_p
+    _cf.CFArrayGetCount.argtypes = [c_void_p]
+    _cf.CFArrayGetCount.restype = ctypes.c_long
+    _cf.CFArrayGetValueAtIndex.argtypes = [c_void_p, ctypes.c_long]
+    _cf.CFArrayGetValueAtIndex.restype = c_void_p
+    _cf.CFRelease.argtypes = [c_void_p]
+
+    _iop = ctypes.CDLL("/usr/lib/libIOReport.dylib")
+    _iop.IOReportCopyChannelsInGroup.argtypes = [c_void_p, c_void_p, ctypes.c_uint64]
+    _iop.IOReportCopyChannelsInGroup.restype = c_void_p
+    _iop.IOReportCreateSubscription.argtypes = [c_void_p, c_void_p, ctypes.POINTER(c_void_p), ctypes.c_uint64, c_void_p]
+    _iop.IOReportCreateSubscription.restype = c_void_p
+    _iop.IOReportCreateSamples.argtypes = [c_void_p, c_void_p, c_void_p]
+    _iop.IOReportCreateSamples.restype = c_void_p
+    _iop.IOReportCreateSamplesDelta.argtypes = [c_void_p, c_void_p, c_void_p]
+    _iop.IOReportCreateSamplesDelta.restype = c_void_p
+    _iop.IOReportChannelGetGroup.argtypes = [c_void_p]
+    _iop.IOReportChannelGetGroup.restype = c_void_p
+    _iop.IOReportChannelGetChannelName.argtypes = [c_void_p]
+    _iop.IOReportChannelGetChannelName.restype = c_void_p
+    _iop.IOReportChannelGetUnitLabel.argtypes = [c_void_p]
+    _iop.IOReportChannelGetUnitLabel.restype = c_void_p
+    _iop.IOReportStateGetCount.argtypes = [c_void_p]
+    _iop.IOReportStateGetCount.restype = ctypes.c_int32
+    _iop.IOReportStateGetNameForIndex.argtypes = [c_void_p, ctypes.c_int32]
+    _iop.IOReportStateGetNameForIndex.restype = c_void_p
+    _iop.IOReportStateGetResidency.argtypes = [c_void_p, ctypes.c_int32]
+    _iop.IOReportStateGetResidency.restype = ctypes.c_int64
+    _iop.IOReportSimpleGetIntegerValue.argtypes = [c_void_p, ctypes.c_uint64]
+    _iop.IOReportSimpleGetIntegerValue.restype = ctypes.c_int64
+
+    class _IOReport:
+        """A live subscription to one IOReport group, sampled as deltas.
+
+        macOS's IOReport works on dictionaries: the channel list is a
+        {"IOReportChannels": [...]} dict, and it must be mutable — the
+        subscription replaces it with the channels it supports, and each
+        sample is the same shape. Sample A → B deltas come from
+        IOReportCreateSamplesDelta.
+        """
+
+        def __init__(self, group):
+            cont = _iop.IOReportCopyChannelsInGroup(_cfstr(group), None, 0)
+            if not cont:
+                raise OSError("IOReport has no %r channels." % group)
+            chan = _cf.CFDictionaryCreateMutableCopy(None, _cf.CFDictionaryGetCount(cont), cont)
+            _cf.CFRelease(cont)
+            self._subscribed = c_void_p()
+            sub = _iop.IOReportCreateSubscription(None, chan, ctypes.byref(self._subscribed), 0, None)
+            if not sub or not self._subscribed.value:
+                raise OSError("Couldn't subscribe to the IOReport channels.")
+            self._sub = sub                     # what the samples are taken against, not the channels asked for
+            self._prev = None
+
+        def delta(self):
+            """[(group, channel, unit, [(state, value)], simple)] since the last call.
+
+            State channels fill the (state, value) pairs; simple channels (no
+            states, such as the Energy Model's per-device energies) carry
+            their one value in the last slot. The first call only sets the
+            baseline and returns []."""
+            new = _iop.IOReportCreateSamples(self._sub, self._subscribed, None)
+            if not new:
+                raise OSError("IOReport sampling failed.")
+            if self._prev is None:
+                self._prev = new
+                return []
+            d = _iop.IOReportCreateSamplesDelta(self._prev, new, None)
+            _cf.CFRelease(self._prev)
+            self._prev = new
+            out = []
+            if d:
+                k = _cfstr("IOReportChannels")
+                try:
+                    items = _cf.CFDictionaryGetValue(d, k)
+                finally:
+                    _cf.CFRelease(k)
+                if items:
+                    for i in range(_cf.CFArrayGetCount(items)):
+                        it = _cf.CFArrayGetValueAtIndex(items, i)
+                        states = [(_cfvalue(_iop.IOReportStateGetNameForIndex(it, j)) or "S%d" % j,
+                                   _iop.IOReportStateGetResidency(it, j))
+                                  for j in range(max(0, _iop.IOReportStateGetCount(it)))]
+                        out.append((_cfvalue(_iop.IOReportChannelGetGroup(it)) or "",
+                                    _cfvalue(_iop.IOReportChannelGetChannelName(it)) or "",
+                                    _cfvalue(_iop.IOReportChannelGetUnitLabel(it)) or "", states,
+                                    None if states else _iop.IOReportSimpleGetIntegerValue(it, 0)))
+                _cf.CFRelease(d)
+            return out
+
+        def close(self):
+            if self._prev:
+                _cf.CFRelease(self._prev)
+                self._prev = None
+            if self._sub:
+                _cf.CFRelease(self._sub)
+                self._sub = None
+            if self._subscribed.value:
+                _cf.CFRelease(self._subscribed)
+                self._subscribed = c_void_p()
+
+    def _gpu_stats():
+        """The IOGPU node's PerformanceStatistics: the Apple GPU's two real engines —
+        tiler (geometry) and renderer (fragments/compute) — which IOReport's GPU Stats
+        group doesn't carry, plus the memory wired for the GPU and the pool it was
+        carved from. The node with the biggest allocation wins, so a Mac with more
+        than one GPU reports the one doing the work."""
+        it = c_uint()
+        if _iokit.IOServiceGetMatchingServices(0, _iokit.IOServiceMatching(b"IOGPU"), ctypes.byref(it)) != 0:
+            return {}
+        out, best = {}, -1
+        while True:
+            svc = _iokit.IOIteratorNext(it)
+            if not svc:
+                break
+            d, ref = _ioprop(svc, "PerformanceStatistics")
+            _iokit.IOObjectRelease(svc)
+            if d:
+                alloc = _gpu_dbl(d, "Alloc system memory") or 0
+                if alloc >= best:
+                    best = alloc
+                    out = {"tiler": _gpu_dbl(d, "Tiler Utilization %"),
+                           "renderer": _gpu_dbl(d, "Renderer Utilization %"),
+                           "wired": _gpu_dbl(d, "In use system memory"), "alloc": alloc or None}
+            if ref:
+                _cf.CFRelease(ref)
+        return out
+
+    class MacGpuSampler:
+        """The GPU's figures, sampled as deltas. Both readers share one sampler: the
+        readings are shares of an interval and watts over one, so they come out right
+        whatever the gap between two samples was."""
+
+        def __init__(self):
+            self._lock = threading.Lock()
+            self._name = _gpu_chip_name()
+            self._report = _IOReport("GPU Stats")
+            try:
+                self._energy = _IOReport("Energy Model")
+            except OSError:
+                self._energy = None
+            self._when = None
+
+        def sample(self):
+            with self._lock:
+                now = time.monotonic()
+                dt = now - self._when if self._when is not None else 0.0
+                self._when = now
+                busy = None
+                for group, channel, unit, states, simple in self._report.delta():
+                    if channel != "GPUPH" or not states:
+                        continue
+                    total = sum(v for _, v in states)
+                    active = sum(v for k, v in states if k not in ("OFF", "IDLE", "DOWN"))
+                    if total > 0:
+                        busy = 100.0 * active / total
+                power = None
+                if self._energy:
+                    mj = nj = None
+                    for group, channel, unit, states, simple in self._energy.delta():
+                        if states or simple is None:
+                            continue
+                        if channel == "GPU0" and unit == "mJ":
+                            mj = simple
+                        elif channel == "GPU Energy" and unit == "nJ":
+                            nj = simple
+                    if nj is not None and dt > 0:      # the live counter on current macOS (GPU0 stays at 0 there)
+                        power = nj / dt / 1e9
+                    elif mj is not None and dt > 0:
+                        power = mj / dt / 1000.0
+                engines = [["3D", round(busy, 1)]] if busy is not None else []
+                stats = _gpu_stats()
+                for key, label in (("tiler", "Tiler"), ("renderer", "Renderer")):
+                    v = stats.get(key)
+                    if v is not None:
+                        engines.append([label, round(min(100.0, max(0.0, v)), 1)])
+                return {"name": self._name, "engines": engines,
+                        "wired": stats.get("wired"), "alloc": stats.get("alloc"),
+                        "power": round(power, 1) if power is not None and power >= 0 else None}
+
+        def close(self):
+            if self._report:
+                self._report.close()
+                self._report = None
+            if self._energy:
+                self._energy.close()
+                self._energy = None
+
+    _gpu_sampler = None
+    _gpu_broken_until = 0.0
+
+    def _mac_gpu_sample():
+        """The sampler's readings, creating it on first use and not retrying a broken
+        subscription every tick."""
+        global _gpu_sampler, _gpu_broken_until
+        mono = time.monotonic()
+        if _gpu_sampler is None:
+            if mono < _gpu_broken_until:
+                return None
+            try:
+                _gpu_sampler = MacGpuSampler()
+            except OSError:
+                _gpu_broken_until = mono + 60.0
+                return None
+        try:
+            return _gpu_sampler.sample()
+        except OSError:
+            try:
+                _gpu_sampler.close()
+            except Exception:
+                pass
+            _gpu_sampler, _gpu_broken_until = None, mono + 60.0
+            return None
+
+    def mac_gpu_readings():
+        """The gpu feed's "mac" key: this Mac's GPU as the app's own reader would report it."""
+        d = _mac_gpu_sample()
+        if not d or not (d.get("engines") or d.get("wired") is not None or d.get("power") is not None):
+            return []                                  # the first sample only sets the baseline
+        m = {}
+        if d.get("power") is not None:
+            m["powerW"] = d["power"]
+        for k in ("wired", "alloc"):
+            if d.get(k) is not None:
+                m[k] = d[k]
+        engines = d.get("engines") or []
+        return [{"key": "mac0", "name": d.get("name") or "GPU", "vendor": "Apple",
+                 "vram": None, "sharedMax": None, "used": None, "shared": None, "committed": None,
+                 "engines": engines, "nodes": [[label, util, None] for label, util in engines],
+                 "procs": [], "m": m}]
+
+    def mac_gpu_overview():
+        """The Overview's GPU row on a Mac, in the shape the other agents' rows have."""
+        d = _mac_gpu_sample()
+        if not d or not d.get("engines"):
+            return None
+        return {"name": d.get("name") or "GPU", "vram": 0, "used": 0, "shared": 0,
+                "engines": d["engines"], "procs": [], "unowned": 0}
+
     # What differs from Linux, put in place
     Cpu, Programs, ProcIO = MacCpu, MacPrograms, MacProcIO
     Disk, disk_names, disk_counters = MacDisk, mac_disk_names, mac_disk_counters
@@ -3451,7 +3721,7 @@ if MAC:
     system_name, distribution = mac_system_name, (lambda: "macos")
     mount_points, gateways, dynamic_range = mac_mount_points, mac_gateways, mac_dynamic_range
     PORTS_SOCKET = "/var/run/omnitop-agent/ports"
-    CAN = "feed,statvfs,iokit,echo,sites"
+    CAN = "feed,statvfs,iokit,echo,sites,macgpu"
 
 
 def mac_plist(label, arguments, user):

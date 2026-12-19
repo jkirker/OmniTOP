@@ -46,6 +46,7 @@ if mac:
 can = set(fields.get("can", "").split(","))
 c.sendall(b"interval 250\nnet all\ndisk all\nmem 500\n" +
           (b'feed disks sample {"iokit": ["*"]}\n' if "iokit" in can else b'feed disks sample {"files": ["/proc/diskstats"]}\n') +
+          (b'feed gpu 500 {"macgpu": {}}\n' if "macgpu" in can else b"") +
           b"echo 500 google=google.com microsoft=microsoft.com att=att.com\n" + (b"procio 1000\n" if "procio" in can else b""))
 seen, first = {}, {}
 c.settimeout(1)
@@ -61,6 +62,8 @@ while time.time() < end:
     seen[kind] = seen.get(kind, 0) + 1
     first.setdefault(kind, line)
     first["last " + kind] = line
+    if line.startswith("feed gpu "):
+        first["last gpu feed"] = line
 print("lines:", seen)
 
 sysline = json.loads(first.get("sys", "sys {}")[4:])
@@ -91,6 +94,18 @@ check("latency to the sites", any(r[2] is not None for r in rows) and {r[3] for 
 if "procio" in can:
     pio = json.loads(first.get("last procio", "procio {}")[7:])
     check("processes' disk I/O", "disks" in pio and not pio.get("e"), str(pio)[:200])
+if mac:
+    check("it offers its GPU", "macgpu" in can, sorted(can))
+    gline = first.get("last gpu feed")
+    g = json.loads(gline.split(" ", 2)[2]) if gline else {}
+    rows = [r for r in (g.get("mac") or []) if isinstance(r, dict)]
+    ok = bool(rows) and rows[0].get("key") == "mac0" and rows[0].get("vendor") == "Apple" \
+        and any(isinstance(e, list) and len(e) == 2 and isinstance(e[1], (int, float)) for e in rows[0].get("engines") or [])
+    check("GPU readings (IOReport and the IOGPU driver)", ok, str(rows)[:300])
+    if ok:
+        m = rows[0].get("m") or {}
+        check("GPU's wired memory and power", isinstance(m.get("wired"), (int, float)) and m["wired"] > 0
+              and (m.get("powerW") is None or m["powerW"] >= 0), m)
 c.close()
 print("%d failed" % len(failures) if failures else "all ok")
 sys.exit(1 if failures else 0)

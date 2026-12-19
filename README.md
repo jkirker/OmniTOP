@@ -592,7 +592,9 @@ Where the figures come from:
   driver's own statistics: the memory wired for the GPU and the pool allocated to it.
   No administrator rights are needed. It's read once a second while the GPU tab shows,
   and not at all otherwise.
-- **Remote Macs**: their agents don't send GPU figures yet.
+- **Remote Macs** (Apple silicon): the same figures their agents read there — IOReport's
+  busy share and power, and the IOGPU driver's tiler and renderer load and wired memory —
+  at most twice a second. Agents from 2.12 on can do this.
 
 ## Run it
 

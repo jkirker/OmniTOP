@@ -63,7 +63,7 @@ ECHO_SINCE = "2.3"            # the version whose agents time Google, Microsoft 
 PROCIO_MS = 1000              # how often processes' disk I/O comes, while a Disk page shows a measure by process
 # A remote machine's GPU figures come at the graphs' Samples rate while its GPU page shows, but no
 # faster than this: agents send feeds every 250 ms at most, and Linux ones start nvidia-smi twice each time.
-GPU_MIN_MS = {"counters": 250, "nvidia": 500}
+GPU_MIN_MS = {"counters": 250, "nvidia": 500, "mac": 500}
 PROCIO_HOLD = 30.0            # seconds a request for it lasts, unless it's made again
 PROCIO_TOP = 16               # processes sent per disk; the rest together as "(other)"
 
@@ -1524,10 +1524,16 @@ class RemoteAgent:
             out += (f"ports {REMOTE_PORTS_MS}\n" if self.monitor.wants_ports(self.machine.id) else "ports off\n") + "probes on\n"
         if "procio" in self.can:
             out += f"procio {PROCIO_MS}\n" if self.monitor.wants_procio(self.machine.id) else "procio off\n"
-        if "counters" in self.can or "nvidia" in self.can:   # the GPU page: Windows' counters, or nvidia-smi and /sys
+        if "counters" in self.can or "nvidia" in self.can or "macgpu" in self.can:
+            # the GPU page: Windows' counters, a Mac's IOReport, or nvidia-smi and /sys
             if self.monitor.wants_gpu(self.machine.id):
-                spec = {"counters": gpumon.REMOTE_COUNTERS} if "counters" in self.can else gpumon.linux_feed_spec()
-                ms = max(interval, GPU_MIN_MS["counters" if "counters" in self.can else "nvidia"])
+                if "counters" in self.can:
+                    spec, kind = {"counters": gpumon.REMOTE_COUNTERS}, "counters"
+                elif "macgpu" in self.can:
+                    spec, kind = {"macgpu": {}}, "mac"
+                else:
+                    spec, kind = gpumon.linux_feed_spec(), "nvidia"
+                ms = max(interval, GPU_MIN_MS[kind])
                 out += f"feed gpu {ms} " + json.dumps(spec, separators=(",", ":")) + "\n"
             else:
                 out += "feed gpu off\n"
@@ -1779,10 +1785,11 @@ class RemoteAgent:
         m.ports, m.dynamic, m.ports_error = "ports" in self.can, None, ""
         m.ports_nets = "portsnet" in self.can
         m.procio = "procio" in self.can
-        if "counters" in self.can or "nvidia" in self.can:
+        if "counters" in self.can or "macgpu" in self.can or "nvidia" in self.can:
             m.gpu = {"can": True, "note": ""}
         elif m.os == "macos":
-            m.gpu = {"can": False, "note": "OmniTOP doesn't read a Mac's GPU yet."}
+            m.gpu = {"can": False, "note": f"Its agent ({m.version or 'an older one'}) doesn't send GPU figures. "
+                                           "Install OmniTOP 2.12's agent there or later to see them."}
         else:
             m.gpu = {"can": False, "note": f"Its agent ({m.version or 'an older one'}) doesn't send GPU figures. "
                                            "Install OmniTOP 2.1's agent there or later to see them."}
@@ -1899,16 +1906,21 @@ class RemoteAgent:
                                     [max(0.0, min(100.0, pct))], [], [])
 
     def _gpu(self, text: str) -> None:
-        """Its GPU feed: a Windows agent's counters, or a Linux agent's nvidia-smi rows and /sys files."""
+        """Its GPU feed: a Windows agent's counters, a Mac's IOReport readings, or a Linux agent's
+        nvidia-smi rows and /sys files."""
         if not self.monitor.wants_gpu(self.machine.id):
             return
         try:
             d = json.loads(text)
-            adapters = (gpumon.from_windows_feed(d.get("counters") or {}, self.gpu_name) if "counters" in self.can
-                        else gpumon.from_linux_feed(d))
+            if "macgpu" in self.can:
+                adapters = [r for r in (d.get("mac") or []) if isinstance(r, dict)]
+            elif "counters" in self.can:
+                adapters = gpumon.from_windows_feed(d.get("counters") or {}, self.gpu_name)
+            else:
+                adapters = gpumon.from_linux_feed(d)
         except (ValueError, TypeError, KeyError, AttributeError, IndexError):
             return
-        note = "" if adapters else ("No GPU with figures was found there." if "counters" in self.can else
+        note = "" if adapters else ("No GPU with figures was found there." if "counters" in self.can or "macgpu" in self.can else
                                     "No GPU with figures was found there: OmniTOP reads NVIDIA's with nvidia-smi, "
                                     "and AMD's and Intel's from /sys.")
         self.monitor.publish_gpu(self.machine.id, adapters, note)
