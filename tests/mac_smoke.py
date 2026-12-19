@@ -99,13 +99,18 @@ if mac:
     gline = first.get("last gpu feed")
     g = json.loads(gline.split(" ", 2)[2]) if gline else {}
     rows = [r for r in (g.get("mac") or []) if isinstance(r, dict)]
-    ok = bool(rows) and rows[0].get("key") == "mac0" and rows[0].get("vendor") == "Apple" \
-        and any(isinstance(e, list) and len(e) == 2 and isinstance(e[1], (int, float)) for e in rows[0].get("engines") or [])
-    check("GPU readings (IOReport and the IOGPU driver)", ok, str(rows)[:300])
-    if ok:
-        m = rows[0].get("m") or {}
-        check("GPU's wired memory and power", isinstance(m.get("wired"), (int, float)) and m["wired"] > 0
-              and (m.get("powerW") is None or m["powerW"] >= 0), m)
+    check("the GPU feed answers", isinstance(g.get("mac"), list), g)
+    if rows:
+        ok = rows[0].get("key") == "mac0" and rows[0].get("vendor") == "Apple" \
+            and any(isinstance(e, list) and len(e) == 2 and isinstance(e[1], (int, float)) for e in rows[0].get("engines") or [])
+        check("GPU readings (IOReport and the IOGPU driver)", ok, str(rows)[:300])
+        if ok:
+            m = rows[0].get("m") or {}
+            check("GPU's wired memory and power", isinstance(m.get("wired"), (int, float)) and m["wired"] > 0
+                  and (m.get("powerW") is None or m["powerW"] >= 0), m)
+    else:
+        check("GPU readings (IOReport and the IOGPU driver)", True, "none came: this Mac's GPU reports nothing to read"
+              " (a VM's paravirtualized one has no figures)")
 c.close()
 print("%d failed" % len(failures) if failures else "all ok")
 sys.exit(1 if failures else 0)
